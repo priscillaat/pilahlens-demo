@@ -146,7 +146,15 @@ def load_bundle():
 
 bundle = load_bundle()
 app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="2.0-onnx")
+from fastapi.middleware.cors import CORSMiddleware
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def preprocess_bytes(raw_bytes: bytes, img_size: int) -> np.ndarray:
     with Image.open(io.BytesIO(raw_bytes)) as img:
