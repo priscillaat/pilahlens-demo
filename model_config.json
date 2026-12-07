@@ -1,0 +1,17 @@
+{
+  "arch": "convnext_small_onnx_int8",
+  "img_size": 256,
+  "classes": [
+    "battery",
+    "biological",
+    "cardboard",
+    "glass",
+    "metal",
+    "paper",
+    "plastic",
+    "trash"
+  ],
+  "temperature": 0.75,
+  "confidence_threshold": 0.78,
+  "max_entropy": 0.75
+}
