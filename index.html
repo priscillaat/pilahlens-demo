@@ -724,14 +724,12 @@
       (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
     let currentStream = null;
-    let imageCapture = null;
     let facingMode = "environment";
     let bestRearDeviceId = null;
     let rearLensChecked = false;
 
     let flashEnabled = false;
     let torchSupported = false;
-    let photoFlashSupported = false;
     let showDebug = true;
     let toastTimer = null;
 
@@ -864,9 +862,7 @@
     }
 
     async function setupTrackCapabilities(stream) {
-      imageCapture = null;
       torchSupported = false;
-      photoFlashSupported = false;
 
       const track = stream.getVideoTracks()[0];
       if (!track) return;
@@ -876,16 +872,6 @@
 
       if (caps && Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
         track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
-      }
-
-      if (typeof ImageCapture !== "undefined") {
-        try {
-          imageCapture = new ImageCapture(track);
-          const photoCaps = await imageCapture.getPhotoCapabilities();
-          if (photoCaps && Array.isArray(photoCaps.fillLightMode)) {
-            photoFlashSupported = photoCaps.fillLightMode.includes("flash");
-          }
-        } catch (_) {}
       }
     }
 
@@ -935,23 +921,7 @@
       }
     }
 
-    function decodeBlobToImage(blob) {
-      return new Promise((resolve, reject) => {
-        const img = new Image();
-        const url = URL.createObjectURL(blob);
-        img.onload = () => {
-          URL.revokeObjectURL(url);
-          resolve(img);
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(url);
-          reject(new Error("Gagal membaca foto dari sensor kamera."));
-        };
-        img.src = url;
-      });
-    }
-
-    function cropSourceToRoiBlob(source, srcW, srcH, outSize = 288, quality = 0.82) {
+    function cropSourceToRoiBlob(source, srcW, srcH, outSize = 288, quality = 0.85) {
       return new Promise((resolve, reject) => {
         const vRect = video.getBoundingClientRect();
         const bRect = roiFrame.getBoundingClientRect();
@@ -984,29 +954,12 @@
       });
     }
 
+    // Ambil langsung dari frame live video agar exposure & warna 100% sesuai layar (hindari bug overexposure takePhoto di Android)
     async function captureBestRoi() {
-      if (imageCapture && typeof imageCapture.takePhoto === "function") {
-        try {
-          const settings = {};
-          if (flashEnabled && photoFlashSupported && !torchSupported) {
-            settings.fillLightMode = "flash";
-          } else if (photoFlashSupported && !flashEnabled) {
-            settings.fillLightMode = "off";
-          }
-
-          const photoBlob = await Promise.race([
-            imageCapture.takePhoto(settings),
-            new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 2500))
-          ]);
-          const img = await decodeBlobToImage(photoBlob);
-          return await cropSourceToRoiBlob(img, img.naturalWidth, img.naturalHeight, 288, 0.82);
-        } catch (_) {}
-      }
-
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       if (!vw || !vh) throw new Error("Kamera belum siap.");
-      return await cropSourceToRoiBlob(video, vw, vh, 288, 0.82);
+      return await cropSourceToRoiBlob(video, vw, vh, 288, 0.85);
     }
 
     function compressFileToBlob(file) {
@@ -1025,8 +978,8 @@
 
           canvas.toBlob(blob => {
             if (!blob) reject(new Error("Gagal memproses gambar."));
-            else resolve({ blob, previewUrl: canvas.toDataURL("image/jpeg", 0.82) });
-          }, "image/jpeg", 0.82);
+            else resolve({ blob, previewUrl: canvas.toDataURL("image/jpeg", 0.85) });
+          }, "image/jpeg", 0.85);
           URL.revokeObjectURL(objUrl);
         };
         img.onerror = () => {
@@ -1219,29 +1172,23 @@
     });
 
     flashBtn.addEventListener("click", async () => {
-      if (!torchSupported && !photoFlashSupported) {
+      if (!torchSupported) {
         showToast(isIOS
           ? "Safari iPhone membatasi flash live — pakai tombol Kamera HD"
-          : "Browser memblokir flash — pakai tombol Kamera HD");
+          : "Browser tidak mendukung flash live — pakai tombol Kamera HD");
         return;
       }
 
       flashEnabled = !flashEnabled;
       updateFlashUI();
 
-      if (torchSupported) {
-        const ok = await setTorch(flashEnabled);
-        if (ok) {
-          showToast(flashEnabled ? "Flash LED dinyalakan" : "Flash LED dimatikan");
-        } else if (photoFlashSupported && flashEnabled) {
-          showToast("Flash aktif (menyala saat tombol Scan ditekan)");
-        } else {
-          flashEnabled = false;
-          updateFlashUI();
-          showToast("Flash ditolak sistem — pakai tombol Kamera HD");
-        }
-      } else if (photoFlashSupported) {
-        showToast(flashEnabled ? "Flash aktif (menyala saat tombol Scan ditekan)" : "Flash dimatikan");
+      const ok = await setTorch(flashEnabled);
+      if (ok) {
+        showToast(flashEnabled ? "Flash LED dinyalakan" : "Flash LED dimatikan");
+      } else {
+        flashEnabled = false;
+        updateFlashUI();
+        showToast("Flash ditolak sistem — pakai tombol Kamera HD");
       }
     });
 
