@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "pilahlens_int8.onnx"
+MODEL_PATH = BASE_DIR / "mobnet_model.keras"
 CONFIG_PATH = BASE_DIR / "model_config.json"
 
 DEFAULT_CLASSES = [
