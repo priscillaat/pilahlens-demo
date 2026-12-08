@@ -96,7 +96,6 @@ DISPLAY_ID = {
 
 
 def load_keras_compat(path: Path):
-    # Model yang disimpan dengan Keras 2 (keras.src.engine.functional) dimuat lewat tf_keras
     try:
         return tf_keras.models.load_model(str(path), compile=False)
     except Exception:
@@ -123,7 +122,6 @@ def load_bundle():
 
     model = load_keras_compat(MODEL_PATH)
 
-    # Deteksi otomatis dimensi input (NHWC: None, H, W, 3) & jumlah kelas output
     input_shape = model.input_shape
     if isinstance(input_shape, list):
         input_shape = input_shape[0]
@@ -139,7 +137,6 @@ def load_bundle():
     if not classes or len(classes) != num_classes:
         classes = DEFAULT_CLASSES_6 if num_classes == 6 else DEFAULT_CLASSES_8[:num_classes]
 
-    # Warmup singkat
     dummy = np.zeros((1, img_size, img_size, 3), dtype=np.float32)
     model(dummy, training=False)
     del dummy
@@ -157,7 +154,7 @@ def load_bundle():
 
 
 bundle = load_bundle()
-app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="3.1-tfkeras-tta")
+app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="3.2-tfkeras-lowram")
 
 app.add_middleware(
     CORSMiddleware,
@@ -229,10 +226,9 @@ def home():
 def health():
     return {
         "status": "ok",
-        "runtime": "tf-keras-cpu",
+        "runtime": "tf-keras-cpu-lowram",
         "img_size": bundle["img_size"],
         "preprocess_mode": bundle["preprocess_mode"],
-        "tta": "2-way-hflip",
         "classes": bundle["classes"],
         "temperature": bundle["temperature"],
         "confidence_threshold": bundle["conf_thresh"],
@@ -250,16 +246,16 @@ async def predict(file: UploadFile = File(...)):
         x = preprocess_bytes(raw, bundle["img_size"], bundle["preprocess_mode"])
     except Exception:
         raise HTTPException(status_code=400, detail="Format gambar tidak valid.")
+    finally:
+        del raw
 
     t0 = time.perf_counter()
 
-    x_flip = np.ascontiguousarray(x[:, :, ::-1, :], dtype=np.float32)
-    batch = np.concatenate([x, x_flip], axis=0)
-
-    preds = bundle["model"](batch, training=False).numpy()
-    p_orig = normalize_output_to_probs(preds[0].astype(np.float32), bundle["temperature"])
-    p_flip = normalize_output_to_probs(preds[1].astype(np.float32), bundle["temperature"])
-    probs = 0.5 * (p_orig + p_flip)
+    # Single-batch inference untuk mencegah lonjakan RAM di container 512 MB
+    pred = bundle["model"](x, training=False).numpy()[0].astype(np.float32)
+    probs = normalize_output_to_probs(pred, bundle["temperature"])
+    del x
+    gc.collect()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
