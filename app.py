@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
 
@@ -109,10 +110,10 @@ def load_bundle():
     classes = cfg.get("classes", DEFAULT_CLASSES)
     img_size = int(cfg.get("img_size", 256))
     temperature = float(cfg.get("temperature", 0.75))
-    conf_thresh = float(cfg.get("confidence_threshold", 0.78))
+    conf_thresh = float(cfg.get("confidence_threshold", 0.72))
     max_entropy = float(cfg.get("max_entropy", 0.75))
 
-    # Pengaturan ketat agar total RAM tetap jauh di bawah batas 512 MB Render Free
+    # Pengaturan ketat agar total RAM tetap rendah di server CPU
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
@@ -145,8 +146,7 @@ def load_bundle():
 
 
 bundle = load_bundle()
-app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="2.0-onnx")
-from fastapi.middleware.cors import CORSMiddleware
+app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="2.1-onnx-tta")
 
 app.add_middleware(
     CORSMiddleware,
@@ -155,6 +155,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 def preprocess_bytes(raw_bytes: bytes, img_size: int) -> np.ndarray:
     with Image.open(io.BytesIO(raw_bytes)) as img:
@@ -200,6 +201,7 @@ def health():
     return {
         "status": "ok",
         "runtime": "onnxruntime-cpu-int8",
+        "tta": "2-way-hflip",
         "classes": bundle["classes"],
         "temperature": bundle["temperature"],
         "confidence_threshold": bundle["conf_thresh"],
@@ -219,8 +221,14 @@ async def predict(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Format gambar tidak valid.")
 
     t0 = time.perf_counter()
-    logits = bundle["session"].run(None, {bundle["input_name"]: x})[0][0]
-    probs = softmax_scaled(logits.astype(np.float32), bundle["temperature"])
+
+    # TTA 2-arah: rata-rata logits gambar asli + cermin horizontal (tetap batch=1 agar aman di ONNX)
+    x_flip = np.ascontiguousarray(x[:, :, :, ::-1], dtype=np.float32)
+    logits_orig = bundle["session"].run(None, {bundle["input_name"]: x})[0][0]
+    logits_flip = bundle["session"].run(None, {bundle["input_name"]: x_flip})[0][0]
+    logits = 0.5 * (logits_orig.astype(np.float32) + logits_flip.astype(np.float32))
+
+    probs = softmax_scaled(logits, bundle["temperature"])
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-8, 1.0))))
