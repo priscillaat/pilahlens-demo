@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import tensorflow as tf
+import tf_keras
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -17,7 +18,11 @@ BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "mobnet_model.keras"
 CONFIG_PATH = BASE_DIR / "model_config.json"
 
-DEFAULT_CLASSES = [
+DEFAULT_CLASSES_6 = [
+    "cardboard", "glass", "metal", "paper", "plastic", "trash",
+]
+
+DEFAULT_CLASSES_8 = [
     "battery", "biological", "cardboard", "glass",
     "metal", "paper", "plastic", "trash",
 ]
@@ -90,14 +95,12 @@ DISPLAY_ID = {
 }
 
 
-def has_internal_rescaling(model) -> bool:
-    for layer in model.layers:
-        if isinstance(layer, tf.keras.layers.Rescaling):
-            return True
-        if hasattr(layer, "layers"):
-            if has_internal_rescaling(layer):
-                return True
-    return False
+def load_keras_compat(path: Path):
+    # Model yang disimpan dengan Keras 2 (keras.src.engine.functional) dimuat lewat tf_keras
+    try:
+        return tf_keras.models.load_model(str(path), compile=False)
+    except Exception:
+        return tf.keras.models.load_model(str(path), compile=False)
 
 
 def load_bundle():
@@ -113,23 +116,28 @@ def load_bundle():
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
 
-    classes = cfg.get("classes", DEFAULT_CLASSES)
     temperature = float(cfg.get("temperature", 1.0))
     conf_thresh = float(cfg.get("confidence_threshold", 0.72))
     max_entropy = float(cfg.get("max_entropy", 0.75))
-    preprocess_mode = cfg.get("preprocess_mode", "auto")
+    preprocess_mode = cfg.get("preprocess_mode", "0_1")
 
-    model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+    model = load_keras_compat(MODEL_PATH)
 
-    # Deteksi otomatis dimensi input dari model (NHWC: None, H, W, 3)
+    # Deteksi otomatis dimensi input (NHWC: None, H, W, 3) & jumlah kelas output
     input_shape = model.input_shape
     if isinstance(input_shape, list):
         input_shape = input_shape[0]
     detected_size = input_shape[1] if (input_shape and len(input_shape) >= 3 and input_shape[1]) else None
     img_size = int(detected_size or cfg.get("img_size", 224))
 
-    if preprocess_mode == "auto":
-        preprocess_mode = "0_255" if has_internal_rescaling(model) else "0_1"
+    output_shape = model.output_shape
+    if isinstance(output_shape, list):
+        output_shape = output_shape[0]
+    num_classes = int(output_shape[-1]) if (output_shape and output_shape[-1]) else 6
+
+    classes = cfg.get("classes")
+    if not classes or len(classes) != num_classes:
+        classes = DEFAULT_CLASSES_6 if num_classes == 6 else DEFAULT_CLASSES_8[:num_classes]
 
     # Warmup singkat
     dummy = np.zeros((1, img_size, img_size, 3), dtype=np.float32)
@@ -149,7 +157,7 @@ def load_bundle():
 
 
 bundle = load_bundle()
-app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="3.0-keras-tta")
+app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="3.1-tfkeras-tta")
 
 app.add_middleware(
     CORSMiddleware,
@@ -171,7 +179,6 @@ def preprocess_bytes(raw_bytes: bytes, img_size: int, mode: str) -> np.ndarray:
         else:
             img = img.convert("RGB")
 
-        # Resize proporsional lalu center crop
         w, h = img.size
         short = min(w, h)
         target_short = int(round(img_size * 1.125))
@@ -188,13 +195,11 @@ def preprocess_bytes(raw_bytes: bytes, img_size: int, mode: str) -> np.ndarray:
             arr = arr / 255.0
         elif mode == "minus1_1":
             arr = (arr / 127.5) - 1.0
-        # Jika mode == "0_255", biarkan 0..255
 
         return np.ascontiguousarray(arr[None, :, :, :], dtype=np.float32)
 
 
 def normalize_output_to_probs(raw_out: np.ndarray, temperature: float) -> np.ndarray:
-    # Cek apakah output model sudah berupa probabilitas softmax (rentang [0,1] dan total ~1.0)
     is_already_probs = (
         np.all(raw_out >= -1e-5)
         and np.all(raw_out <= 1.0 + 1e-5)
@@ -224,7 +229,7 @@ def home():
 def health():
     return {
         "status": "ok",
-        "runtime": "tensorflow-keras-cpu",
+        "runtime": "tf-keras-cpu",
         "img_size": bundle["img_size"],
         "preprocess_mode": bundle["preprocess_mode"],
         "tta": "2-way-hflip",
@@ -248,7 +253,6 @@ async def predict(file: UploadFile = File(...)):
 
     t0 = time.perf_counter()
 
-    # Horizontal flip pada axis width (NHWC -> axis 2)
     x_flip = np.ascontiguousarray(x[:, :, ::-1, :], dtype=np.float32)
     batch = np.concatenate([x, x_flip], axis=0)
 
