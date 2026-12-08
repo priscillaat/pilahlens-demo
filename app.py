@@ -7,22 +7,17 @@ import urllib.request
 from pathlib import Path
 
 import numpy as np
-import tensorflow as tf
-import tf_keras
+import onnxruntime as ort
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "mobnet_model.keras"
+MODEL_PATH = BASE_DIR / "pilahlens_int8.onnx"
 CONFIG_PATH = BASE_DIR / "model_config.json"
 
-DEFAULT_CLASSES_6 = [
-    "cardboard", "glass", "metal", "paper", "plastic", "trash",
-]
-
-DEFAULT_CLASSES_8 = [
+DEFAULT_CLASSES = [
     "battery", "biological", "cardboard", "glass",
     "metal", "paper", "plastic", "trash",
 ]
@@ -94,12 +89,8 @@ DISPLAY_ID = {
     },
 }
 
-
-def load_keras_compat(path: Path):
-    try:
-        return tf_keras.models.load_model(str(path), compile=False)
-    except Exception:
-        return tf.keras.models.load_model(str(path), compile=False)
+MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
 
 def load_bundle():
@@ -108,45 +99,44 @@ def load_bundle():
         urllib.request.urlretrieve(model_url, MODEL_PATH)
 
     if not MODEL_PATH.exists():
-        raise FileNotFoundError(f"File model Keras tidak ditemukan: {MODEL_PATH}")
+        raise FileNotFoundError(f"File model ONNX tidak ditemukan: {MODEL_PATH}")
 
     cfg = {}
     if CONFIG_PATH.exists():
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
 
-    temperature = float(cfg.get("temperature", 1.0))
+    classes = cfg.get("classes", DEFAULT_CLASSES)
+    img_size = int(cfg.get("img_size", 256))
+    temperature = float(cfg.get("temperature", 0.75))
     conf_thresh = float(cfg.get("confidence_threshold", 0.72))
     max_entropy = float(cfg.get("max_entropy", 0.75))
-    preprocess_mode = cfg.get("preprocess_mode", "0_1")
 
-    model = load_keras_compat(MODEL_PATH)
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    opts.enable_mem_pattern = False
+    opts.enable_cpu_mem_arena = False
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
 
-    input_shape = model.input_shape
-    if isinstance(input_shape, list):
-        input_shape = input_shape[0]
-    detected_size = input_shape[1] if (input_shape and len(input_shape) >= 3 and input_shape[1]) else None
-    img_size = int(detected_size or cfg.get("img_size", 224))
+    session = ort.InferenceSession(
+        str(MODEL_PATH),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+    input_name = session.get_inputs()[0].name
 
-    output_shape = model.output_shape
-    if isinstance(output_shape, list):
-        output_shape = output_shape[0]
-    num_classes = int(output_shape[-1]) if (output_shape and output_shape[-1]) else 6
-
-    classes = cfg.get("classes")
-    if not classes or len(classes) != num_classes:
-        classes = DEFAULT_CLASSES_6 if num_classes == 6 else DEFAULT_CLASSES_8[:num_classes]
-
-    dummy = np.zeros((1, img_size, img_size, 3), dtype=np.float32)
-    model(dummy, training=False)
+    # Warmup singkat
+    dummy = np.zeros((1, 3, img_size, img_size), dtype=np.float32)
+    session.run(None, {input_name: dummy})
     del dummy
     gc.collect()
 
     return {
-        "model": model,
+        "session": session,
+        "input_name": input_name,
         "classes": classes,
         "img_size": img_size,
-        "preprocess_mode": preprocess_mode,
         "temperature": temperature,
         "conf_thresh": conf_thresh,
         "max_entropy": max_entropy,
@@ -154,7 +144,7 @@ def load_bundle():
 
 
 bundle = load_bundle()
-app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="3.2-tfkeras-lowram")
+app = FastAPI(title="PilahLens AI - Pemilah Sampah", version="2.1-onnx-tta")
 
 app.add_middleware(
     CORSMiddleware,
@@ -165,7 +155,7 @@ app.add_middleware(
 )
 
 
-def preprocess_bytes(raw_bytes: bytes, img_size: int, mode: str) -> np.ndarray:
+def preprocess_bytes(raw_bytes: bytes, img_size: int) -> np.ndarray:
     with Image.open(io.BytesIO(raw_bytes)) as img:
         img = ImageOps.exif_transpose(img)
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
@@ -178,8 +168,7 @@ def preprocess_bytes(raw_bytes: bytes, img_size: int, mode: str) -> np.ndarray:
 
         w, h = img.size
         short = min(w, h)
-        target_short = int(round(img_size * 1.125))
-        scale = target_short / short
+        scale = 288.0 / short
         nw, nh = int(round(w * scale)), int(round(h * scale))
         img = img.resize((nw, nh), Image.Resampling.BILINEAR)
 
@@ -187,31 +176,14 @@ def preprocess_bytes(raw_bytes: bytes, img_size: int, mode: str) -> np.ndarray:
         top = (nh - img_size) // 2
         img = img.crop((left, top, left + img_size, top + img_size))
 
-        arr = np.asarray(img, dtype=np.float32)
-        if mode == "0_1":
-            arr = arr / 255.0
-        elif mode == "minus1_1":
-            arr = (arr / 127.5) - 1.0
-
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        arr = np.transpose(arr, (2, 0, 1))
+        arr = (arr - MEAN) / STD
         return np.ascontiguousarray(arr[None, :, :, :], dtype=np.float32)
 
 
-def normalize_output_to_probs(raw_out: np.ndarray, temperature: float) -> np.ndarray:
-    is_already_probs = (
-        np.all(raw_out >= -1e-5)
-        and np.all(raw_out <= 1.0 + 1e-5)
-        and np.isclose(np.sum(raw_out), 1.0, atol=1e-2)
-    )
-    if is_already_probs:
-        probs = np.clip(raw_out, 1e-8, 1.0)
-        if temperature != 1.0:
-            logits = np.log(probs) / temperature
-            logits -= np.max(logits)
-            exps = np.exp(logits)
-            return exps / np.sum(exps)
-        return probs / np.sum(probs)
-
-    scaled = raw_out / max(temperature, 1e-4)
+def softmax_scaled(logits: np.ndarray, temperature: float) -> np.ndarray:
+    scaled = logits / temperature
     shifted = scaled - np.max(scaled)
     exps = np.exp(shifted)
     return exps / np.sum(exps)
@@ -226,9 +198,8 @@ def home():
 def health():
     return {
         "status": "ok",
-        "runtime": "tf-keras-cpu-lowram",
-        "img_size": bundle["img_size"],
-        "preprocess_mode": bundle["preprocess_mode"],
+        "runtime": "onnxruntime-cpu-int8",
+        "tta": "2-way-hflip",
         "classes": bundle["classes"],
         "temperature": bundle["temperature"],
         "confidence_threshold": bundle["conf_thresh"],
@@ -243,20 +214,18 @@ async def predict(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="File gambar kosong.")
 
     try:
-        x = preprocess_bytes(raw, bundle["img_size"], bundle["preprocess_mode"])
+        x = preprocess_bytes(raw, bundle["img_size"])
     except Exception:
         raise HTTPException(status_code=400, detail="Format gambar tidak valid.")
-    finally:
-        del raw
 
     t0 = time.perf_counter()
 
-    # Single-batch inference untuk mencegah lonjakan RAM di container 512 MB
-    pred = bundle["model"](x, training=False).numpy()[0].astype(np.float32)
-    probs = normalize_output_to_probs(pred, bundle["temperature"])
-    del x
-    gc.collect()
+    x_flip = np.ascontiguousarray(x[:, :, :, ::-1], dtype=np.float32)
+    logits_orig = bundle["session"].run(None, {bundle["input_name"]: x})[0][0]
+    logits_flip = bundle["session"].run(None, {bundle["input_name"]: x_flip})[0][0]
+    logits = 0.5 * (logits_orig.astype(np.float32) + logits_flip.astype(np.float32))
 
+    probs = softmax_scaled(logits, bundle["temperature"])
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-8, 1.0))))

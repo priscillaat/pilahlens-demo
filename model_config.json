@@ -1,8 +1,9 @@
 {
-  "arch": "mobilenet_v2_tf_keras",
-  "img_size": 224,
-  "preprocess_mode": "0_1",
+  "arch": "convnext_small_onnx_int8",
+  "img_size": 256,
   "classes": [
+    "battery",
+    "biological",
     "cardboard",
     "glass",
     "metal",
@@ -10,7 +11,7 @@
     "plastic",
     "trash"
   ],
-  "temperature": 1.0,
+  "temperature": 0.75,
   "confidence_threshold": 0.72,
   "max_entropy": 0.75
 }
