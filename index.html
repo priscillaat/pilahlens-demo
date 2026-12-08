@@ -954,7 +954,6 @@
       });
     }
 
-    // Ambil langsung dari frame live video agar exposure & warna 100% sesuai layar (hindari bug overexposure takePhoto di Android)
     async function captureBestRoi() {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
@@ -1231,7 +1230,6 @@
       showToast(showDebug ? "Detail AI ditampilkan" : "Detail AI disembunyikan");
     });
 
-    // Khusus iOS Safari: hidupkan ulang kamera otomatis setelah kembali dari Kamera HD atau pindah tab
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && !resultSheet.classList.contains("open")) {
         if (!isStreamAlive()) startCamera();

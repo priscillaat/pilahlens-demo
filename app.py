@@ -94,7 +94,6 @@ STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
 
 def load_bundle():
-    # Opsional: otomatis unduh model dari URL jika memakai penyimpanan eksternal (Hugging Face Hub)
     model_url = os.getenv("MODEL_URL", "").strip()
     if not MODEL_PATH.exists() and model_url:
         urllib.request.urlretrieve(model_url, MODEL_PATH)
@@ -113,7 +112,6 @@ def load_bundle():
     conf_thresh = float(cfg.get("confidence_threshold", 0.72))
     max_entropy = float(cfg.get("max_entropy", 0.75))
 
-    # Pengaturan ketat agar total RAM tetap rendah di server CPU
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
@@ -222,7 +220,6 @@ async def predict(file: UploadFile = File(...)):
 
     t0 = time.perf_counter()
 
-    # TTA 2-arah: rata-rata logits gambar asli + cermin horizontal (tetap batch=1 agar aman di ONNX)
     x_flip = np.ascontiguousarray(x[:, :, :, ::-1], dtype=np.float32)
     logits_orig = bundle["session"].run(None, {bundle["input_name"]: x})[0][0]
     logits_flip = bundle["session"].run(None, {bundle["input_name"]: x_flip})[0][0]
